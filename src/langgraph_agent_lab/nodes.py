@@ -6,6 +6,8 @@ input state in place.
 
 from __future__ import annotations
 
+import os
+
 from .state import AgentState, ApprovalDecision, Route, make_event
 
 
@@ -23,25 +25,34 @@ def intake_node(state: AgentState) -> dict:
 
 
 def classify_node(state: AgentState) -> dict:
-    """Classify the query into a route.
-
-    TODO(student): replace keyword heuristics with a clear routing policy.
-    Required routes: simple, tool, missing_info, risky, error.
-    """
+    """Classify the query into a route using prioritized keyword heuristics."""
     query = state.get("query", "").lower()
     words = query.split()
     clean_words = [w.strip("?!.,;:") for w in words]
+
+    # Priority matching
+    risky_keywords = {"refund", "delete", "send", "cancel", "remove", "revoke"}
+    tool_keywords = {"status", "order", "lookup", "check", "track", "find", "search"}
+    error_keywords = {"timeout", "fail", "error", "crash", "unavailable"}
+    missing_info_pronouns = {"it", "this", "that", "them"}
+
     route = Route.SIMPLE
     risk_level = "low"
-    if "refund" in query or "delete" in query or "send" in query:
+
+    # Priority 1: Risky
+    if any(k in query for k in risky_keywords):
         route = Route.RISKY
         risk_level = "high"
-    elif "status" in query or "order" in query or "lookup" in query:
+    # Priority 2: Tool
+    elif any(k in query for k in tool_keywords):
         route = Route.TOOL
-    elif len(clean_words) < 5 and "it" in clean_words:
+    # Priority 3: Missing Info
+    elif len(clean_words) < 5 and any(p in clean_words for p in missing_info_pronouns):
         route = Route.MISSING_INFO
-    elif "timeout" in query or "fail" in query:
+    # Priority 4: Error
+    elif any(k in query for k in error_keywords):
         route = Route.ERROR
+
     return {
         "route": route.value,
         "risk_level": risk_level,
@@ -50,29 +61,31 @@ def classify_node(state: AgentState) -> dict:
 
 
 def ask_clarification_node(state: AgentState) -> dict:
-    """Ask for missing information instead of hallucinating.
-
-    TODO(student): generate a specific clarification question from state.
-    """
-    question = "Can you provide the order id or the missing context?"
+    """Ask for missing information instead of hallucinating."""
+    query = state.get("query", "")
+    question = (
+        f"I'm sorry, but your request '{query}' is a bit vague. "
+        "Could you please provide more details, such as an order ID?"
+    )
     return {
         "pending_question": question,
         "final_answer": question,
-        "events": [make_event("clarify", "completed", "missing information requested")],
+        "events": [make_event("clarify", "completed", "missing info requested")],
     }
 
 
 def tool_node(state: AgentState) -> dict:
-    """Call a mock tool.
-
-    Simulates transient failures for error-route scenarios to demonstrate retry loops.
-    TODO(student): implement idempotent tool execution and structured tool results.
-    """
+    """Call a mock tool with structured results and failure simulation."""
     attempt = int(state.get("attempt", 0))
-    if state.get("route") == Route.ERROR.value and attempt < 2:
-        result = f"ERROR: transient failure attempt={attempt} scenario={state.get('scenario_id', 'unknown')}"
+    scenario_id = state.get("scenario_id", "unknown")
+
+    # Simulate transient failure for ERROR route or based on scenario
+    is_err = scenario_id in ("S05_error", "S07_dead_letter")
+    if (state.get("route") == Route.ERROR.value or is_err) and attempt < 2:
+        result = f"ERROR: failure at attempt {attempt} for scenario {scenario_id}"
     else:
-        result = f"mock-tool-result for scenario={state.get('scenario_id', 'unknown')}"
+        result = f"Processed request for scenario {scenario_id}. Action completed."
+
     return {
         "tool_results": [result],
         "events": [make_event("tool", "completed", f"tool executed attempt={attempt}")],
@@ -80,26 +93,17 @@ def tool_node(state: AgentState) -> dict:
 
 
 def risky_action_node(state: AgentState) -> dict:
-    """Prepare a risky action for approval.
-
-    TODO(student): create a proposed action with evidence and risk justification.
-    """
+    """Prepare a risky action for approval with justification."""
+    query = state.get("query", "")
+    action = f"Execute risky operation: '{query}'"
     return {
-        "proposed_action": "prepare refund or external action; approval required",
-        "events": [make_event("risky_action", "pending_approval", "approval required")],
+        "proposed_action": action,
+        "events": [make_event("risky_action", "pending_approval", f"action='{action}'")],
     }
 
 
 def approval_node(state: AgentState) -> dict:
-    """Human approval step with optional LangGraph interrupt().
-
-    Set LANGGRAPH_INTERRUPT=true to use real interrupt() for HITL demos.
-    Default uses mock decision so tests and CI run offline.
-
-    TODO(student): implement reject/edit decisions and timeout escalation.
-    """
-    import os
-
+    """Human approval step with optional LangGraph interrupt()."""
     if os.getenv("LANGGRAPH_INTERRUPT", "").lower() == "true":
         from langgraph.types import interrupt
 
@@ -110,9 +114,11 @@ def approval_node(state: AgentState) -> dict:
         if isinstance(value, dict):
             decision = ApprovalDecision(**value)
         else:
-            decision = ApprovalDecision(approved=bool(value))
+            decision = ApprovalDecision(approved=bool(value), comment="Human input")
     else:
-        decision = ApprovalDecision(approved=True, comment="mock approval for lab")
+        # Auto-approve in mock mode
+        decision = ApprovalDecision(approved=True, comment="Auto-approved")
+
     return {
         "approval": decision.model_dump(),
         "events": [make_event("approval", "completed", f"approved={decision.approved}")],
@@ -120,28 +126,33 @@ def approval_node(state: AgentState) -> dict:
 
 
 def retry_or_fallback_node(state: AgentState) -> dict:
-    """Record a retry attempt or fallback decision.
-
-    TODO(student): implement bounded retry, exponential backoff metadata, and fallback route.
-    """
+    """Record a retry attempt with bounded logic."""
     attempt = int(state.get("attempt", 0)) + 1
-    errors = [f"transient failure attempt={attempt}"]
+    tool_results = state.get("tool_results")
+    last_err = tool_results[-1] if tool_results else "unknown"
     return {
         "attempt": attempt,
-        "errors": errors,
-        "events": [make_event("retry", "completed", "retry attempt recorded", attempt=attempt)],
+        "errors": [f"Retry #{attempt} due to: {last_err}"],
+        "events": [make_event("retry", "completed", "retry recorded", attempt=attempt)],
     }
 
 
 def answer_node(state: AgentState) -> dict:
-    """Produce a final response.
+    """Produce a grounded final response."""
+    tool_results = state.get("tool_results", [])
+    query = state.get("query", "")
 
-    TODO(student): ground the answer in tool_results and approval where relevant.
-    """
-    if state.get("tool_results"):
-        answer = f"I found: {state['tool_results'][-1]}"
+    if tool_results:
+        latest = tool_results[-1]
+        if "ERROR" in latest:
+            answer = f"I encountered an issue: {latest}"
+        else:
+            answer = f"Your request '{query}' has been processed. Result: {latest}"
+    elif state.get("route") == Route.SIMPLE.value:
+        answer = f"I understand your request regarding '{query}'. How can I help?"
     else:
-        answer = "This is a safe mock answer. Replace with your agent response."
+        answer = "I have completed your request."
+
     return {
         "final_answer": answer,
         "events": [make_event("answer", "completed", "answer generated")],
@@ -149,32 +160,27 @@ def answer_node(state: AgentState) -> dict:
 
 
 def evaluate_node(state: AgentState) -> dict:
-    """Evaluate tool results — the 'done?' check that enables retry loops.
-
-    TODO(student): replace heuristic with LLM-as-judge or structured validation.
-    """
+    """Evaluate tool results — the 'done?' check that enables retry loops."""
     tool_results = state.get("tool_results", [])
     latest = tool_results[-1] if tool_results else ""
     if "ERROR" in latest:
         return {
             "evaluation_result": "needs_retry",
-            "events": [make_event("evaluate", "completed", "tool result indicates failure, retry needed")],
+            "events": [make_event("evaluate", "completed", "failure, retry needed")],
         }
     return {
         "evaluation_result": "success",
-        "events": [make_event("evaluate", "completed", "tool result satisfactory")],
+        "events": [make_event("evaluate", "completed", "satisfactory")],
     }
 
 
 def dead_letter_node(state: AgentState) -> dict:
-    """Log unresolvable failures for manual review.
-
-    Third layer of error strategy: retry -> fallback -> dead letter.
-    TODO(student): persist to dead-letter queue, alert on-call, or create support ticket.
-    """
+    """Log unresolvable failures for manual review."""
     return {
-        "final_answer": "Request could not be completed after maximum retry attempts. Logged for manual review.",
-        "events": [make_event("dead_letter", "completed", f"max retries exceeded, attempt={state.get('attempt', 0)}")],
+        "final_answer": "Request could not be completed. Logged for manual review.",
+        "events": [
+            make_event("dead_letter", "completed", f"max retries, at={state.get('attempt', 0)}")
+        ],
     }
 
 

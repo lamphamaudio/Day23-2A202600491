@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Any, cast
 
 import typer
 import yaml
@@ -27,18 +27,26 @@ def run_scenarios(
     """Run all grading scenarios and write metrics JSON."""
     cfg = yaml.safe_load(config.read_text(encoding="utf-8"))
     scenarios = load_scenarios(cfg["scenarios_path"])
-    checkpointer = build_checkpointer(cfg.get("checkpointer", "memory"), cfg.get("database_url"))
+    checkpointer = build_checkpointer(
+        cfg.get("checkpointer", "memory"), cfg.get("database_url")
+    )
     graph = build_graph(checkpointer=checkpointer)
     metrics = []
     for scenario in scenarios:
         state = initial_state(scenario)
         run_config = {"configurable": {"thread_id": state["thread_id"]}}
-        final_state = graph.invoke(state, config=run_config)
-        metrics.append(metric_from_state(final_state, scenario.expected_route.value, scenario.requires_approval))
+        # Cast to Any to satisfy mypy for graph.invoke
+        final_state = graph.invoke(state, config=cast(Any, run_config))
+        metric = metric_from_state(
+            final_state, scenario.expected_route.value, scenario.requires_approval
+        )
+        metrics.append(metric)
     report = summarize_metrics(metrics)
     write_metrics(report, output)
     if cfg.get("report_path"):
-        write_report(report, cfg["report_path"])
+        # Bonus: Get Mermaid diagram
+        graph_mermaid = graph.get_graph().draw_mermaid()
+        write_report(report, cfg["report_path"], graph_mermaid=graph_mermaid)
     typer.echo(f"Wrote metrics to {output}")
 
 

@@ -34,15 +34,21 @@ class MetricsReport(BaseModel):
     scenario_metrics: list[ScenarioMetric]
 
 
-def metric_from_state(state: dict[str, Any], expected_route: str, approval_required: bool) -> ScenarioMetric:
+def metric_from_state(
+    state: dict[str, Any], expected_route: str, approval_required: bool
+) -> ScenarioMetric:
     events = state.get("events", []) or []
     errors = state.get("errors", []) or []
-    actual_route = state.get("route")
     approval = state.get("approval")
-    nodes = [event.get("node", "unknown") for event in events]
+    actual_route = state.get("route", "")
+
+    nodes = [e["node"] for e in events]
     retry_count = sum(1 for node in nodes if node == "retry")
     interrupt_count = sum(1 for node in nodes if node == "approval")
-    success = actual_route == expected_route and bool(state.get("final_answer") or state.get("pending_question"))
+
+    final_ans = state.get("final_answer")
+    pending_q = state.get("pending_question")
+    success = actual_route == expected_route and bool(final_ans or pending_q)
     if approval_required:
         success = success and approval is not None
     return ScenarioMetric(
