@@ -2,22 +2,25 @@ import importlib.util
 
 import pytest
 
-pytestmark = pytest.mark.skipif(importlib.util.find_spec("langgraph") is None, reason="langgraph not installed in local environment")
-
 from langgraph_agent_lab.graph import build_graph
 from langgraph_agent_lab.persistence import build_checkpointer
 from langgraph_agent_lab.state import Route, Scenario, initial_state
 
+pytestmark = pytest.mark.skipif(
+    importlib.util.find_spec("langgraph") is None, 
+    reason="langgraph not installed"
+)
+
 
 @pytest.mark.parametrize(
-    ("query", "expected_route"),
+    "query, expected_route",
     [
-        ("How do I reset my password?", Route.SIMPLE.value),
-        ("Please lookup order status for order 123", Route.TOOL.value),
-        ("Refund this customer", Route.RISKY.value),
+        ("order status 123", "tool"),
+        ("refund my money", "risky"),
+        ("hello", "simple"),
     ],
 )
-def test_graph_runs_basic_routes(query, expected_route):
+def test_graph_runs_basic_routes(query: str, expected_route: str) -> None:
     graph = build_graph(checkpointer=build_checkpointer("memory"))
     scenario = Scenario(id="smoke", query=query, expected_route=Route(expected_route))
     state = initial_state(scenario)
